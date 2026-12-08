@@ -71,6 +71,14 @@ import {
   transformHotelStatsToStatJERecords,
   type ChoiceMapping,
 } from "../choice";
+import {
+  loadHotelKeyMapping,
+  parseHotelKeyReport,
+  parseHotelKeyBusinessDate,
+  transformHotelKeyReportToJERecords,
+  transformHotelKeyReportToStatJERecords,
+  type HotelKeyMapping,
+} from "../hotelkey";
 
 /**
  * Interface for the file processing event
@@ -354,6 +362,13 @@ export class FileProcessor {
         correlationId,
       );
 
+      // Load HotelKey mappings (one per property — see loadHotelKeyMappingsIfNeeded
+      // doc comment for why this is per-property rather than a single shared mapping)
+      const hotelKeyMappings = await this.loadHotelKeyMappingsIfNeeded(
+        organizedFiles,
+        correlationId,
+      );
+
       // Step 3: Process each property's files (Phase 3B)
       const processedFiles = await this.processPropertyFiles(
         organizedFiles,
@@ -368,7 +383,7 @@ export class FileProcessor {
 
       // Step 4: Apply account code mappings (Phase 3C) with duplicate detection (Phase 6)
       // Routes Opera files to the Opera path, Choice files to the Choice path,
-      // all others to the VisualMatrix path.
+      // HotelKey files to the HotelKey path, all others to the VisualMatrix path.
       const {
         reports: transformedData,
         skippedDuplicates,
@@ -381,6 +396,7 @@ export class FileProcessor {
         visualMatrixData,
         operaMapping,
         choiceMapping,
+        hotelKeyMappings,
       );
 
       logger.info("Data transformations applied", {
@@ -1131,10 +1147,16 @@ export class FileProcessor {
               correlationId,
             );
 
-            // Choice Hotels CSV files must be stored as raw text so the Choice
-            // parsers receive the original CSV content.  Bypass the CSV parser
-            // to avoid having the content JSON-stringified into CSVParsedData.
-            if (getChoiceFileType(file.filename) !== null) {
+            // Choice Hotels and HotelKey CSV files must be stored as raw text so
+            // their respective parsers receive the original CSV content. Bypass
+            // the generic CSV parser to avoid having the content JSON-stringified
+            // into CSVParsedData — the generic parser also assumes a single
+            // consistent column count per file, which HotelKey's combined,
+            // multi-section report violates.
+            if (
+              getChoiceFileType(file.filename) !== null ||
+              getHotelKeyFileType(file.filename) !== null
+            ) {
               processedFiles.push({
                 fileKey: file.key,
                 originalContent: fileContent.toString("utf-8"),
@@ -1300,6 +1322,7 @@ export class FileProcessor {
     visualMatrixData?: VisualMatrixData | null,
     operaMapping?: OperaMapping | null,
     choiceMapping?: ChoiceMapping | null,
+    hotelKeyMappings?: Map<string, HotelKeyMapping> | null,
   ): Promise<{
     reports: ConsolidatedReport[];
     skippedDuplicates: SkippedDuplicate[];
@@ -1375,11 +1398,23 @@ export class FileProcessor {
       correlationId,
     );
 
-    // Exclude Opera and Choice files from the VM loop below
+    // --- HotelKey file processing ---
+    await this.processHotelKeyFiles(
+      deduplicatedFiles,
+      organizedFiles,
+      hotelKeyMappings ?? new Map(),
+      overrideEmails,
+      reportsByProperty,
+      skippedDuplicates,
+      correlationId,
+    );
+
+    // Exclude Opera, Choice, and HotelKey files from the VM loop below
     const vmFiles = deduplicatedFiles.filter(
       (f) =>
         getOperaFileType(f.fileKey) === null &&
-        getChoiceFileType(f.fileKey) === null,
+        getChoiceFileType(f.fileKey) === null &&
+        getHotelKeyFileType(f.fileKey) === null,
     );
 
     for (const file of vmFiles) {
@@ -2585,6 +2620,38 @@ export class FileProcessor {
   }
 
   /**
+   * Load HotelKey mappings for every property that has at least one HotelKey
+   * file in this batch. Unlike Opera/Choice (a single shared mapping across
+   * all properties), HotelKey resolves one mapping workbook PER PROPERTY —
+   * see hotelkey-mapping-loader.ts doc comment for why: multiple properties
+   * are expected on HotelKey over time, each with its own mapping workbook
+   * under its own `hotelkey/{property-slug}/` S3 subfolder.
+   */
+  private async loadHotelKeyMappingsIfNeeded(
+    organizedFiles: OrganizedFiles,
+    correlationId: string,
+  ): Promise<Map<string, HotelKeyMapping>> {
+    const mappings = new Map<string, HotelKeyMapping>();
+
+    for (const [propertyId, dateMap] of Object.entries(organizedFiles)) {
+      const hasHotelKeyFiles = Object.values(dateMap).some((files) =>
+        files.some((f) => getHotelKeyFileType(f.filename) !== null),
+      );
+      if (!hasHotelKeyFiles) continue;
+
+      const mapping = await loadHotelKeyMapping(
+        this.s3Client,
+        this.mappingBucket,
+        propertyId,
+        correlationId,
+      );
+      if (mapping) mappings.set(propertyId, mapping);
+    }
+
+    return mappings;
+  }
+
+  /**
    * Process Choice Hotels journal-summary / hotel-statistics file pairs.
    *
    * For each property+date with Choice files:
@@ -2787,6 +2854,168 @@ export class FileProcessor {
   }
 
   /**
+   * Process HotelKey "...-final-audit.csv" files.
+   *
+   * Unlike Opera/Choice, HotelKey sends exactly ONE combined file per
+   * property per day (both JE and StatJE data in the same CSV), so there's
+   * no "pair matching" or "missing file" concept to track here — either the
+   * file is present for a given property+date, or there's nothing to do.
+   *
+   * The business date comes from the FILENAME (one day before the embedded
+   * date, per the hotel's own confirmation — see parseHotelKeyBusinessDate),
+   * not from the file's content, since no date is embedded anywhere in the
+   * report body itself.
+   *
+   * Results are merged directly into `reportsByProperty`.
+   */
+  private async processHotelKeyFiles(
+    processedFiles: ProcessedFileData[],
+    organizedFiles: OrganizedFiles,
+    hotelKeyMappings: Map<string, HotelKeyMapping>,
+    overrideEmails: string[],
+    reportsByProperty: { [key: string]: ConsolidatedReport },
+    skippedDuplicates: SkippedDuplicate[],
+    correlationId: string,
+  ): Promise<void> {
+    const logger = createCorrelatedLogger(correlationId, {
+      operation: "process_hotelkey_files",
+    });
+
+    const fileByKey = new Map<string, ProcessedFileData>(
+      processedFiles.map((f) => [f.fileKey, f]),
+    );
+
+    for (const [propertyId, dateMap] of Object.entries(organizedFiles)) {
+      for (const [folderDate, s3Files] of Object.entries(dateMap)) {
+        const hotelKeyS3 = s3Files.find(
+          (f) => getHotelKeyFileType(f.filename) !== null,
+        );
+        if (!hotelKeyS3) continue; // no HotelKey file this day
+
+        const hotelKeyFile = fileByKey.get(hotelKeyS3.key);
+        if (!hotelKeyFile || hotelKeyFile.errors.length > 0) {
+          logger.warn("HotelKey file missing or failed to parse — skipping", {
+            propertyId,
+            folderDate,
+          });
+          continue;
+        }
+
+        const businessDate =
+          parseHotelKeyBusinessDate(hotelKeyS3.filename) ?? folderDate;
+        if (!parseHotelKeyBusinessDate(hotelKeyS3.filename)) {
+          logger.warn(
+            "Could not parse business date from HotelKey filename — falling back to folder date",
+            { propertyId, filename: hotelKeyS3.filename, folderDate },
+          );
+        }
+
+        const reportKey = `${propertyId}|${businessDate}`;
+
+        // Duplicate detection
+        const duplicateCheck = await this.duplicateDetector.checkIfProcessed(
+          propertyId,
+          businessDate,
+          correlationId,
+        );
+
+        if (duplicateCheck.isAlreadyProcessed) {
+          const senderEmail = await this.getSenderEmailFromMetadata(
+            hotelKeyFile.fileKey,
+            correlationId,
+          );
+          const isOverride =
+            overrideEmails.length > 0 &&
+            senderEmail !== null &&
+            overrideEmails.includes(senderEmail.toLowerCase());
+
+          if (!isOverride) {
+            skippedDuplicates.push({
+              propertyName: propertyId,
+              businessDate,
+              fileKey: hotelKeyFile.fileKey,
+              reason: "already_processed",
+            });
+            continue;
+          }
+        }
+
+        const mapping = hotelKeyMappings.get(propertyId);
+        if (!mapping) {
+          logger.warn("No HotelKey mapping loaded for property — skipping", {
+            propertyId,
+            folderDate,
+          });
+          continue;
+        }
+
+        let report;
+        try {
+          const rawText = this.extractRawText(hotelKeyFile.originalContent);
+          report = parseHotelKeyReport(rawText);
+        } catch (err) {
+          logger.error("Failed to parse HotelKey report", err as Error, {
+            fileKey: hotelKeyFile.fileKey,
+          });
+          continue;
+        }
+
+        const jeRecords = transformHotelKeyReportToJERecords(
+          report,
+          mapping,
+          correlationId,
+        );
+        const statJERecords = transformHotelKeyReportToStatJERecords(
+          report,
+          mapping,
+          correlationId,
+        );
+
+        const allRecords = [
+          ...jeRecords.map((r) => ({ ...r, propertyId })),
+          ...statJERecords.map((r) => ({ ...r, propertyId })),
+        ];
+
+        if (allRecords.length === 0) continue;
+
+        const propertyConfigService = getPropertyConfigService();
+        const propertyConfig =
+          propertyConfigService.getPropertyConfigOrDefault(propertyId);
+
+        if (!reportsByProperty[reportKey]) {
+          reportsByProperty[reportKey] = {
+            propertyId,
+            propertyName: propertyConfig.propertyName,
+            reportDate: businessDate,
+            totalFiles: 0,
+            totalRecords: 0,
+            data: [],
+            summary: {
+              processingTime: 0,
+              errors: [],
+              successfulFiles: 0,
+              failedFiles: 0,
+            },
+          };
+        }
+
+        const reportEntry = reportsByProperty[reportKey];
+        reportEntry.totalFiles += 1;
+        reportEntry.totalRecords += allRecords.length;
+        reportEntry.data.push(...allRecords);
+        reportEntry.summary.successfulFiles += 1;
+
+        logger.info("HotelKey file processed", {
+          propertyId,
+          businessDate,
+          jeRecords: jeRecords.length,
+          statJERecords: statJERecords.length,
+        });
+      }
+    }
+  }
+
+  /**
    * Helper method to load VisualMatrix mapping configuration
    */
   private async loadVisualMatrixMapping(
@@ -2813,9 +3042,10 @@ export class FileProcessor {
       const mappingFiles = (listResult.Contents || [])
         .filter(
           (obj) =>
-            // Exclude Opera and Choice mapping files (under their respective prefixes)
+            // Exclude Opera, Choice, and HotelKey mapping files (under their respective prefixes)
             !obj.Key?.startsWith("opera/") &&
             !obj.Key?.startsWith("choice/") &&
+            !obj.Key?.startsWith("hotelkey/") &&
             (obj.Key?.toLowerCase().endsWith(".xlsx") ||
               obj.Key?.toLowerCase().endsWith(".xls") ||
               obj.Key?.toLowerCase().endsWith(".csv")), // Also support CSV files that are actually Excel
@@ -3621,6 +3851,28 @@ export function getChoiceFileType(
   if (/^hotel[ _]statistics_.*\.csv$/i.test(name)) return "hotel-statistics";
   if (/^hotel[ _]journal[ _]summary_.*\.csv$/i.test(name))
     return "journal-summary";
+  return null;
+}
+
+/**
+ * Determine whether a filename is a HotelKey "final audit" report.
+ * Returns "final-audit" or null.
+ *
+ * Expected filename (as sent by the PMS, generation-date-prefixed):
+ *   "Nov 10, 2026-HSAOR-Holiday Inn Express and Suites Ashland-final-audit.csv"
+ *
+ * The email-processor's sanitizeFilename() replaces every non-alphanumeric/
+ * dot/dash/underscore character with "_" and then collapses runs of 2+
+ * underscores into one, so by the time this is checked in S3 the real name
+ * is e.g. "Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit.csv".
+ * Matching is intentionally loose (just the "-final-audit.csv" suffix) so it
+ * is robust to both the raw and sanitized forms.
+ */
+export function getHotelKeyFileType(
+  filenameOrKey: string,
+): "final-audit" | null {
+  const name = filenameOrKey.split("/").pop() ?? filenameOrKey;
+  if (/-final-audit\.csv$/i.test(name)) return "final-audit";
   return null;
 }
 
