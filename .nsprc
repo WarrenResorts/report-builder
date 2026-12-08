@@ -1,1 +1,3 @@
-{}
+{
+  "1252168": "unzipper Zip Slip (GHSA-2756-j7rr-9464) via exceljs@4.4.0->unzipper@0.10.14. exceljs only requires unzipper in its streaming WorkbookReader (lib/stream/xlsx/workbook-reader.js); every workbook load in this codebase uses workbook.xlsx.read(), which parses via JSZip in memory, and nothing in src uses WorkbookReader, so unzipper is never invoked. We also only read mapping workbooks that we upload ourselves to the mapping bucket. exceljs@4.4.0 (latest) pins unzipper@^0.10.11 and the fix is in unzipper >0.12.3, so there is no non-override upgrade path; an `overrides` pin breaks CDK's NodejsFunction Lambda bundling (its generated bundling package.json doesn't carry the `overrides` field, so `npm ci` sees the lockfile as out of sync and fails). Remove once exceljs bumps its unzipper dependency past 0.12.3."
+}
