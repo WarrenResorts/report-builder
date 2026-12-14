@@ -68,6 +68,14 @@ describe("parseHotelKeyBusinessDate", () => {
     ).toBe("2026-11-09");
   });
 
+  it("extracts the business date from the name as stored in S3 (copy suffix + unique ID)", () => {
+    expect(
+      parseHotelKeyBusinessDate(
+        "daily-files/holiday-inn-express-clover-lane/2026-12-10/Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit_1__3509012b.csv",
+      ),
+    ).toBe("2026-11-09");
+  });
+
   it("works from a full S3 key, not just a bare filename", () => {
     expect(
       parseHotelKeyBusinessDate(

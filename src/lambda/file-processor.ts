@@ -3865,14 +3865,21 @@ export function getChoiceFileType(
  * dot/dash/underscore character with "_" and then collapses runs of 2+
  * underscores into one, so by the time this is checked in S3 the real name
  * is e.g. "Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit.csv".
- * Matching is intentionally loose (just the "-final-audit.csv" suffix) so it
- * is robust to both the raw and sanitized forms.
+ *
+ * The email-processor then also inserts an 8-character unique ID before the
+ * extension (addUniqueIdentifier), so the name actually stored in S3 — and
+ * checked here — is e.g.
+ * "Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit_3509012b.csv".
+ * A browser-style copy suffix such as " (1)" can also appear before the ID
+ * (becoming "_1_"). Matching is therefore intentionally loose: "-final-audit"
+ * followed by anything, then ".csv". Missing the unique-ID suffix once caused
+ * HotelKey files to be treated as Visual Matrix files and silently skipped.
  */
 export function getHotelKeyFileType(
   filenameOrKey: string,
 ): "final-audit" | null {
   const name = filenameOrKey.split("/").pop() ?? filenameOrKey;
-  if (/-final-audit\.csv$/i.test(name)) return "final-audit";
+  if (/-final-audit.*\.csv$/i.test(name)) return "final-audit";
   return null;
 }
 
