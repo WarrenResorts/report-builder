@@ -197,6 +197,41 @@ Push JE/StatJE records directly into NetSuite via API in addition to the existin
 - [ ] **Still waiting on hotels/NetSuite admin**: sandbox account availability (check Setup → Company → Manage Sandboxes, or ask their rep), whether Statistical Journal Entry is exposed via SuiteTalk REST on their tier (biggest open unknown — may mean JE-only automation if not), auth method (TBA vs OAuth2), any custom required fields/segments on their JE/StatJE forms, JE approval routing behavior, and confirmation they don't manually adjust values during today's CSV import
 - [ ] See `docs/netsuite-direct-import-proposal.md` for full technical reference
 
+### Phase 16: HotelKey Pipeline (new PMS, portfolio-wide migration) 🚧 **[IN PROGRESS]**
+
+The hotels are migrating from their current PMS'es (Visual Matrix, Opera/IHG, and eventually Choice) to a new PMS called **HotelKey**, over time, property by property. HotelKey exports a single combined "final audit" CSV per property per day containing **both** JE-relevant data (charge-type revenue, taxes, payment methods, ledger balances) and StatJE-relevant data (room counts, Occupancy %, ADR, RevPAR) in one file — unlike Opera's two separate `.txt` files. The mapping workbook format is new/bespoke (10 columns: `Report Type, Account, Descr, Column, Multiplier, Subsidiary, Location, Sub Name, Glacct Code, Glacct Name`) despite its sheet being named `"Opera"` by the hotel (it is **not** compatible with the existing Opera mapping loader's column layout — it needs its own loader).
+
+**First property**: `holiday-inn-express-clover-lane` — currently live on the Opera/IHG pipeline, same sender (`hsaor-donotreply@hotels.ihg.com`), migrating in place. Confirmed **no `PropertyConfig` changes needed**: `subsidiaryInternalId: "10"`, `locationInternalId: "5"`, `creditCardDepositAccount: "10030-531"` already match the new mapping exactly. Dispatch stays purely filename-pattern-based (no pipeline-type field exists or is needed), so the same slug naturally starts routing to the new HotelKey code path once the hotel's sender starts sending `.csv` instead of `.txt` — both pipelines can coexist harmlessly during cutover since the user has confirmed there's no need to guard against both arriving on the same day (dev cutover will be clean).
+
+**Explicitly portfolio-wide**: this must be built as a generic, reusable pipeline (like Opera/Choice), not special-cased to this one property, since every property is expected to eventually migrate to HotelKey regardless of what they're on today.
+
+**Key technical risk identified and handled**: the combined CSV has multiple distinct sub-report sections, several sharing generic header text (`"Type"`, `"PAYMENT METHOD:"`) across different semantic sections. Confirmed **real name collisions** in the sample file — `In House`, `Advance Deposit`, `Direct Bill` each appear in both the Ledger Balances section (`Net Change` column, what the mapping wants) and an unrelated cash-drawer-reconciliation section (different numbers); `BAD DEBT WRITE OFF` appears as both a charge-type code (7600) and a payment-method name. A flat whole-file name search would silently grab the wrong number. **As-built**: `parseHotelKeyReport` splits the file into blank-line-delimited blocks, classifies each as code-keyed (second header column is literally `"Charge Type Code"` — merged into one `chargeTypesByCode` map) or name-keyed (kept as an ordered list of `namedSections`, each with its own `columns`/`rowsByName`); `resolveHotelKeyValue(report, account, column)` checks the code map first, then searches `namedSections` in file order for the first section whose columns include the requested `column` **and** whose rows include the requested `account` — the combination of column-presence + row-presence fully disambiguates all three real collisions (verified against the real sample file, not just hand-built fixtures).
+
+**Mapping-loader design must NOT copy Opera's "newest file in flat prefix" approach as-is** — that pattern only works today because Opera has exactly one property. Since multiple properties are expected on HotelKey, the loader must resolve **per-property** mapping workbooks (e.g. `hotelkey/{property-slug}/*.xlsx` subfolders), not a single prefix-wide "newest wins" lookup, to avoid one property's mapping file silently overwriting another's once a second HotelKey property onboards.
+
+- [x] Received and analyzed sample HotelKey mapping workbook (`HIEX HotelKey Mapping 11.10.26.xlsx`) and sample daily report CSV (`...-HSAOR-Holiday Inn Express and Suites Ashland-final-audit.csv`)
+- [x] Confirmed property identity: same physical hotel as existing Opera property `holiday-inn-express-clover-lane` (matching NetSuite IDs), not a new property
+- [x] Confirmed no `PropertyConfig` changes needed for this property
+- [x] Confirmed production sender address: same existing address already configured for this property (reused once the hotel is told to start sending to dev)
+- [x] Confirmed scope: HotelKey is the eventual universal PMS for the whole portfolio — design generically, not property-specific
+- [x] Identified section-collision parsing risk with concrete evidence from the sample file
+- [x] Created `feature/hotelkey-pipeline` branch
+- [x] `src/hotelkey/hotelkey-mapping-loader.ts` — `HotelKeyMappingEntry`/`HotelKeyMapping` types (dual-mapping, array per key); S3 prefix `hotelkey/{property-slug}/`; per-property "newest file in that property's subfolder" resolution via `loadHotelKeyMapping`; `parseHotelKeyMappingWorkbook` reads `workbook.worksheets[0]` by **position** (robust to the hotel's sheet literally being named `"Opera"`)
+- [x] `src/hotelkey/hotelkey-report-parser.ts` — section-aware CSV parser (`parseHotelKeyReport`/`resolveHotelKeyValue`, design detailed above); local quote-aware `parseHotelKeyCsvRow()` splitter (handles `"2,571.06"`-style quoted thousands separators, same format Choice uses); `resolveHotelKeyValue` returns `undefined` (not a throw) when an `Account`/`Column` can't be resolved, and the transformation layer logs a warning and skips that row
+- [x] `src/hotelkey/hotelkey-transformation.ts` — `transformHotelKeyReportToJERecords` / `transformHotelKeyReportToStatJERecords`, driven by the mapping's `Report Type` (Accounting/Statistical) + `Column`; **no aggregation** — each mapping row emits its own `TransformedJERecord`/`TransformedStatJERecord` (confirmed via `journal-entry-generator.ts` that no downstream account-level netting happens, so multiple rows against one GL account is the correct/expected shape, e.g. VISA/MASTER/DISCOVER/AMEX all land on the same account as separate lines); JE skips zero-amount rows, StatJE does **not** (zero occupancy is still meaningful); ADR/Occupancy/RevPAR/Available-Rooms come straight from the file's own precomputed Statistical rows (Choice-style) — no hardcoded room-revenue-code-set math needed
+- [x] `file-processor.ts`: new `getHotelKeyFileType()` filename matcher — match on the stable `-final-audit.csv` suffix (case-insensitive); wired into `applyAccountCodeMappings` via new `processHotelKeyFiles()` (single-file-per-property-per-day, no pair-matching/missing-file tracking needed, unlike Opera/Choice) and `loadHotelKeyMappingsIfNeeded()` (per-property mapping map, loaded once per batch); generic CSV parser bypassed for HotelKey files (stored as raw text) same as Choice, since the generic parser's single-consistent-column-count assumption doesn't hold for a 15-section combined file
+- [x] Add `hotelkey/` to the Visual Matrix mapping loader's prefix-exclusion list (alongside `opera/`/`choice/`)
+- [x] Business-date handling: HotelKey filename date = business date **+ 1 day** (per the hotel's email) — `parseHotelKeyBusinessDate()` extracts the filename date and subtracts one UTC day, with a fallback to the S3 folder date (with a warning) if the filename doesn't match the expected pattern
+- [x] Email processor: confirmed `.csv` already accepted as a valid attachment type generically (`validExtensions` in `email-processor.ts`) — no new routing needed since sender is already mapped to this property's slug
+- [x] Full unit test coverage for the new parser/loader/transformation modules (49 tests across the three `src/hotelkey/*.test.ts` files) plus `getHotelKeyFileType` unit tests in `file-processor.test.ts` — all passing, `npm run build`/`lint`/`format:check` clean, `better-npm-audit audit --level high` clean (moderate-only advisories, none new). Additionally smoke-tested end-to-end against the **real** sample mapping + CSV (not just hand-built fixtures) — all 7 real StatJE values matched the sample report exactly (Available Rooms=65, ADR=123.80, RevPAR=41.90, Occupancy=33.85%, etc.) and 13 real JE lines were generated correctly.
+- [ ] Upload the HotelKey mapping XLSX to `hotelkey/holiday-inn-express-clover-lane/` in the **dev** mapping bucket
+- [ ] Tell the hotel to start sending HotelKey exports to the dev environment; get a real test file processed end-to-end
+- [ ] Iterate on multiplier/GL corrections with the hotel (they've flagged they expect to adjust some) — same dev-verify-with-hotel-signoff loop used for Choice
+- [ ] Write `docs/hotelkey-pipeline.md` (format reference, section-parsing design, per-property mapping-folder convention)
+- [ ] Update `AGENTS.md` architecture + onboarding sections once the pipeline is proven in dev
+- [ ] Production rollout: add dev-verified mapping + SSM entries to prod (if sender changes) and deploy, once hotel confirms HSAOR/Clover Lane is ready to cut over for real
+- [ ] Revisit Opera's own mapping-loader "newest file in flat prefix" pattern — same per-property-subfolder fix should probably be retrofitted there too before a second Opera property ever appears (tracked here, not blocking this phase)
+
 ### Phase 7: Day-to-Day Comparison Engine
 - [ ] Enhanced S3 storage structure for processed daily data
 - [ ] Historical data retrieval functions
@@ -406,6 +441,7 @@ Enhanced S3 Structure:
 - **IHG / Opera pipeline (Phase 12)**: Complete and live in production for `holiday-inn-express-clover-lane`.
 - **Dependencies**: All packages updated to latest (except `pdf-parse` — v2 migration blocked, see Phase 13).
 - **Phase 14 (Choice Hotels pipeline)**: Implementation complete on `feature/choice-hotels-pipeline`. Awaiting SSM configuration in dev/prod and mapping file upload before deployment.
+- **Phase 16 (HotelKey pipeline)**: In progress on `feature/hotelkey-pipeline`. Design complete (see Phase 16 above); implementation starting with `holiday-inn-express-clover-lane` as the first property migrating off Opera/IHG. Intended as the eventual universal PMS pipeline for the whole portfolio.
 
 ### Phase-Based Branch Strategy
 1. **`feat/file-processing-engine`** ← **MERGED / PRODUCTION BASE ✅**
@@ -459,6 +495,11 @@ Enhanced S3 Structure:
    - `feature/netsuite-sandbox-verification` — **blocked** on hotels providing sandbox access
    - `feature/netsuite-production-rollout` — depends on sandbox verification branch
 
+8. **`feature/hotelkey-pipeline`** ← **IN PROGRESS** (Phase 16)
+   - New HotelKey mapping loader (per-property S3 subfolders), section-aware CSV parser, transformation
+   - First property: `holiday-inn-express-clover-lane` (migrating off Opera/IHG)
+   - Designed as a generic, portfolio-wide pipeline — more properties will follow
+
 ### Implementation Considerations
 - **DLQ (Phase 7)**: Critical for production reliability, low cost impact
 - **Monitoring (Phase 8)**: High business value, ~$6/month cost increase
@@ -478,7 +519,8 @@ Enhanced S3 Structure:
    - Implemented, tested, and verified in dev with hotel sign-off on PR #194
    - Remaining: PR review/merge, production SSM + mapping upload, manual prod deploy trigger
 10. **IN PROGRESS**: Phase 15 - NetSuite Direct Import (see Phase 15 above) — scaffolding/pipeline-integration branches can proceed now; sandbox-verification branch blocked on hotels' NetSuite admin
-11. **NEXT**: Phase 7 - Day-to-Day Comparison Engine
+11. **IN PROGRESS**: Phase 16 - HotelKey Pipeline (see Phase 16 above) — new portfolio-wide PMS migration, starting with `holiday-inn-express-clover-lane`
+12. **NEXT**: Phase 7 - Day-to-Day Comparison Engine
     - Historical data storage and retrieval system
     - Delta calculation algorithms for day-over-day changes
     - Enhanced reporting with change summaries

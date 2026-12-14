@@ -5,6 +5,7 @@ import {
   FileProcessor,
   getOperaFileType,
   getChoiceFileType,
+  getHotelKeyFileType,
   buildVisualMatrixTotalRoomsRecord,
   VM_TOTAL_ROOMS_ACCOUNT,
 } from "./file-processor";
@@ -3128,6 +3129,73 @@ describe("getChoiceFileType", () => {
     expect(
       getChoiceFileType("Hotel_Journal_Summary_2026-07-07_1a348d85.csv"),
     ).toBe("journal-summary");
+  });
+});
+
+// ─── getHotelKeyFileType ────────────────────────────────────────────────────────
+
+describe("getHotelKeyFileType", () => {
+  it("detects a final-audit file using the raw (unsanitized) filename", () => {
+    expect(
+      getHotelKeyFileType(
+        "Nov 10, 2026-HSAOR-Holiday Inn Express and Suites Ashland-final-audit.csv",
+      ),
+    ).toBe("final-audit");
+  });
+
+  it("detects a final-audit file using the sanitized (underscore) filename", () => {
+    expect(
+      getHotelKeyFileType(
+        "Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit.csv",
+      ),
+    ).toBe("final-audit");
+  });
+
+  // Regression: email-processor's addUniqueIdentifier() inserts "_<8 hex>"
+  // before the extension, so this is the real shape of the name stored in S3.
+  // The matcher originally required the name to end in "-final-audit.csv" and
+  // silently missed every HotelKey file in dev.
+  it("detects a final-audit file with the email-processor unique ID suffix", () => {
+    expect(
+      getHotelKeyFileType(
+        "Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit_3509012b.csv",
+      ),
+    ).toBe("final-audit");
+  });
+
+  it("detects a final-audit file with a browser copy suffix and unique ID", () => {
+    expect(
+      getHotelKeyFileType(
+        "daily-files/holiday-inn-express-clover-lane/2026-12-10/Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit_1__3509012b.csv",
+      ),
+    ).toBe("final-audit");
+  });
+
+  it("returns null for unrecognised filename", () => {
+    expect(getHotelKeyFileType("report.pdf")).toBeNull();
+  });
+
+  it("returns null for a non-csv file containing final-audit", () => {
+    expect(getHotelKeyFileType("Nov_10_2026-HSAOR-final-audit.pdf")).toBeNull();
+  });
+
+  it("returns null for an Opera/Choice-shaped filename", () => {
+    expect(getHotelKeyFileType("trial_balance_2026-06-14.txt")).toBeNull();
+    expect(getHotelKeyFileType("Hotel Statistics_2026-06-14.csv")).toBeNull();
+  });
+
+  it("handles full S3 key by using only the final segment", () => {
+    expect(
+      getHotelKeyFileType(
+        "daily-files/holiday-inn-express-clover-lane/2026-11-10/Nov_10_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit.csv",
+      ),
+    ).toBe("final-audit");
+  });
+
+  it("is case-insensitive", () => {
+    expect(getHotelKeyFileType("SOMEHOTEL-FINAL-AUDIT.CSV")).toBe(
+      "final-audit",
+    );
   });
 });
 
