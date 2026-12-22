@@ -3046,6 +3046,218 @@ Room Revenue: 500.00`;
       );
     });
   });
+
+  describe("HotelKey multi-file processing", () => {
+    const SLUG = "holiday-inn-express-clover-lane";
+    const FOLDER_DATE = "2026-12-22";
+
+    const hotelKeyCsv = (roomRevenue: string) =>
+      [
+        '"Charge Type Name","Charge Type Code","Actual Today","Net Today"',
+        `ACCOMMODATION,RR,${roomRevenue},${roomRevenue}`,
+        `Totals,,${roomRevenue},${roomRevenue}`,
+      ].join("\n");
+
+    // Filename as stored in S3: sanitized, plus the email-processor's unique ID.
+    // The filename date is the generation date = business date + 1 day.
+    const makeFile = (monthDay: string, uniqueId: string, content: string) => {
+      const filename = `${monthDay}_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit_${uniqueId}.csv`;
+      const key = `daily-files/${SLUG}/${FOLDER_DATE}/${filename}`;
+      return {
+        s3: {
+          key,
+          lastModified: new Date(),
+          size: content.length,
+          propertyId: SLUG,
+          date: FOLDER_DATE,
+          filename,
+        },
+        processed: {
+          fileKey: key,
+          // HotelKey files are stored as raw CSV text (generic parser bypassed)
+          originalContent: content,
+          transformedData: [],
+          errors: [] as string[],
+          propertyId: SLUG,
+          processingTime: 0,
+        },
+      };
+    };
+
+    const hotelKeyMappings = new Map([
+      [
+        SLUG,
+        new Map([
+          [
+            "RR",
+            [
+              {
+                reportType: "Accounting" as const,
+                account: "RR",
+                description: "ACCOMMODATION",
+                column: "Net Today",
+                multiplier: 1,
+                subsidiary: "10",
+                location: "5",
+                subName: "Holiday Inn Express - Clover Lane",
+                glAcctCode: "40110-634",
+                glAcctName: "Room Revenue",
+              },
+            ],
+          ],
+        ]),
+      ],
+    ]);
+
+    const dummyVisualMatrixData = {
+      mappings: [
+        {
+          recId: 1,
+          srcAcctCode: "RC",
+          srcAcctDesc: "Room Charge",
+          xrefKey: "RC",
+          acctId: 1,
+          propertyId: 0,
+          propertyName: "",
+          acctCode: "40110",
+          acctSuffix: "",
+          acctName: "Revenue - Direct Booking",
+          multiplier: 1,
+          created: new Date(),
+          updated: new Date(),
+        },
+      ],
+      metadata: {
+        totalMappings: 1,
+        uniqueSourceCodes: 1,
+        uniqueTargetCodes: 1,
+        lastUpdated: new Date(),
+        hasPropertySpecificMappings: false,
+      },
+      sourceCodeMap: new Map(),
+      targetCodeMap: new Map(),
+    };
+
+    const run = async (
+      processor: FileProcessor,
+      files: ReturnType<typeof makeFile>[],
+      mappings: Map<string, unknown> = hotelKeyMappings,
+    ) =>
+      (processor as any).applyAccountCodeMappings(
+        files.map((f) => f.processed),
+        { [SLUG]: { [FOLDER_DATE]: files.map((f) => f.s3) } },
+        "test-correlation-id",
+        dummyVisualMatrixData,
+        null,
+        null,
+        mappings,
+      );
+
+    it("processes every HotelKey file in a folder, one report per business date", async () => {
+      const processor = new FileProcessor();
+      // Three different days sent at once (a backfill): filename dates
+      // Oct 29/30/31 => business dates Oct 28/29/30.
+      const files = [
+        makeFile("Oct_29", "aaaaaaaa", hotelKeyCsv("100.00")),
+        makeFile("Oct_30", "bbbbbbbb", hotelKeyCsv("200.00")),
+        makeFile("Oct_31", "cccccccc", hotelKeyCsv("300.00")),
+      ];
+
+      const { reports, skippedDuplicates } = await run(processor, files);
+
+      expect(skippedDuplicates).toEqual([]);
+      expect(
+        reports.map((r: ConsolidatedReport) => r.reportDate).sort(),
+      ).toEqual(["2026-10-28", "2026-10-29", "2026-10-30"]);
+      for (const report of reports) {
+        expect(report.propertyId).toBe(SLUG);
+        expect(report.totalFiles).toBe(1);
+        expect(report.totalRecords).toBe(1);
+      }
+      // Each date carries its own amount (not the first file's data repeated)
+      const byDate = Object.fromEntries(
+        reports.map((r: ConsolidatedReport) => [
+          r.reportDate,
+          (r.data[0] as { mappedAmount: number }).mappedAmount,
+        ]),
+      );
+      expect(byDate).toEqual({
+        "2026-10-28": 100,
+        "2026-10-29": 200,
+        "2026-10-30": 300,
+      });
+    });
+
+    it("keeps only one report when the same business date is sent twice", async () => {
+      const processor = new FileProcessor();
+      const files = [
+        makeFile("Oct_29", "aaaaaaaa", hotelKeyCsv("100.00")),
+        makeFile("Oct_29", "dddddddd", hotelKeyCsv("100.00")),
+        makeFile("Oct_30", "bbbbbbbb", hotelKeyCsv("200.00")),
+      ];
+
+      const { reports } = await run(processor, files);
+
+      expect(
+        reports.map((r: ConsolidatedReport) => r.reportDate).sort(),
+      ).toEqual(["2026-10-28", "2026-10-29"]);
+      // The repeated date must not be double counted
+      const oct28 = reports.find(
+        (r: ConsolidatedReport) => r.reportDate === "2026-10-28",
+      );
+      expect(oct28.totalFiles).toBe(1);
+      expect(oct28.totalRecords).toBe(1);
+    });
+
+    it("skips only the dates that were already processed", async () => {
+      const processor = new FileProcessor();
+      // First lookup (Oct 28) already processed; the others are new.
+      (
+        processor as any
+      ).duplicateDetector.checkIfProcessed.mockResolvedValueOnce({
+        isAlreadyProcessed: true,
+        markerKey: "processed-markers/2026-10-28/x.json",
+      });
+      // No override sender for the skipped file
+      mockS3Client.send.mockResolvedValueOnce({ Metadata: {} });
+
+      const files = [
+        makeFile("Oct_29", "aaaaaaaa", hotelKeyCsv("100.00")),
+        makeFile("Oct_30", "bbbbbbbb", hotelKeyCsv("200.00")),
+        makeFile("Oct_31", "cccccccc", hotelKeyCsv("300.00")),
+      ];
+
+      const { reports, skippedDuplicates } = await run(processor, files);
+
+      expect(skippedDuplicates).toHaveLength(1);
+      expect(skippedDuplicates[0].businessDate).toBe("2026-10-28");
+      expect(skippedDuplicates[0].reason).toBe("already_processed");
+      expect(
+        reports.map((r: ConsolidatedReport) => r.reportDate).sort(),
+      ).toEqual(["2026-10-29", "2026-10-30"]);
+    });
+
+    it("skips a file that failed to parse and still processes the others", async () => {
+      const processor = new FileProcessor();
+      const bad = makeFile("Oct_29", "aaaaaaaa", hotelKeyCsv("100.00"));
+      bad.processed.errors = ["download failed"];
+      const good = makeFile("Oct_30", "bbbbbbbb", hotelKeyCsv("200.00"));
+
+      const { reports } = await run(processor, [bad, good]);
+
+      expect(reports).toHaveLength(1);
+      expect(reports[0].reportDate).toBe("2026-10-29");
+    });
+
+    it("skips HotelKey files when no mapping is loaded for the property", async () => {
+      const processor = new FileProcessor();
+      const files = [makeFile("Oct_29", "aaaaaaaa", hotelKeyCsv("100.00"))];
+
+      const { reports } = await run(processor, files, new Map());
+
+      expect(reports).toEqual([]);
+    });
+  });
 });
 
 // ─── getOperaFileType ─────────────────────────────────────────────────────────

@@ -1013,11 +1013,24 @@ export class FileProcessor {
           ? "stat_dmy_seg"
           : null;
       const choiceType = getChoiceFileType(fileName);
+
+      // HotelKey files are raw CSV text with no business date inside, so the
+      // JSON parse above always falls back to "yesterday". Without this, every
+      // HotelKey file for a property would share one key and all but the first
+      // would be dropped as "duplicates" (e.g. a multi-day backfill). The real
+      // business date is in the filename, so key on that instead.
+      const hotelKeyType = getHotelKeyFileType(fileName);
+      if (hotelKeyType) {
+        businessDate = parseHotelKeyBusinessDate(fileName) ?? businessDate;
+      }
+
       const deduplicationKey = operaFileType
         ? `${propertyName}|${businessDate}|${operaFileType}`
         : choiceType
           ? `${propertyName}|${businessDate}|${choiceType}`
-          : `${propertyName}|${businessDate}`;
+          : hotelKeyType
+            ? `${propertyName}|${businessDate}|${hotelKeyType}`
+            : `${propertyName}|${businessDate}`;
 
       identities.push({
         file,
@@ -2884,133 +2897,165 @@ export class FileProcessor {
     const fileByKey = new Map<string, ProcessedFileData>(
       processedFiles.map((f) => [f.fileKey, f]),
     );
+    const handledReportKeys = new Set<string>();
 
     for (const [propertyId, dateMap] of Object.entries(organizedFiles)) {
       for (const [folderDate, s3Files] of Object.entries(dateMap)) {
-        const hotelKeyS3 = s3Files.find(
+        // A folder can hold many HotelKey files for one property (e.g. a
+        // multi-day backfill sent in one go), each for a different business
+        // date — process all of them, not just the first.
+        const hotelKeyS3Files = s3Files.filter(
           (f) => getHotelKeyFileType(f.filename) !== null,
         );
-        if (!hotelKeyS3) continue; // no HotelKey file this day
 
-        const hotelKeyFile = fileByKey.get(hotelKeyS3.key);
-        if (!hotelKeyFile || hotelKeyFile.errors.length > 0) {
-          logger.warn("HotelKey file missing or failed to parse — skipping", {
-            propertyId,
-            folderDate,
-          });
-          continue;
-        }
-
-        const businessDate =
-          parseHotelKeyBusinessDate(hotelKeyS3.filename) ?? folderDate;
-        if (!parseHotelKeyBusinessDate(hotelKeyS3.filename)) {
-          logger.warn(
-            "Could not parse business date from HotelKey filename — falling back to folder date",
-            { propertyId, filename: hotelKeyS3.filename, folderDate },
-          );
-        }
-
-        const reportKey = `${propertyId}|${businessDate}`;
-
-        // Duplicate detection
-        const duplicateCheck = await this.duplicateDetector.checkIfProcessed(
-          propertyId,
-          businessDate,
-          correlationId,
-        );
-
-        if (duplicateCheck.isAlreadyProcessed) {
-          const senderEmail = await this.getSenderEmailFromMetadata(
-            hotelKeyFile.fileKey,
-            correlationId,
-          );
-          const isOverride =
-            overrideEmails.length > 0 &&
-            senderEmail !== null &&
-            overrideEmails.includes(senderEmail.toLowerCase());
-
-          if (!isOverride) {
-            skippedDuplicates.push({
-              propertyName: propertyId,
-              businessDate,
-              fileKey: hotelKeyFile.fileKey,
-              reason: "already_processed",
+        for (const hotelKeyS3 of hotelKeyS3Files) {
+          const hotelKeyFile = fileByKey.get(hotelKeyS3.key);
+          if (!hotelKeyFile) {
+            // Not in processedFiles: removed by post-parse duplicate detection
+            // (same property + business date sent more than once in this run).
+            logger.debug(
+              "HotelKey file not in processed set (removed as in-run duplicate) — skipping",
+              { propertyId, folderDate, fileKey: hotelKeyS3.key },
+            );
+            continue;
+          }
+          if (hotelKeyFile.errors.length > 0) {
+            logger.warn("HotelKey file failed to parse — skipping", {
+              propertyId,
+              folderDate,
+              fileKey: hotelKeyS3.key,
             });
             continue;
           }
-        }
 
-        const mapping = hotelKeyMappings.get(propertyId);
-        if (!mapping) {
-          logger.warn("No HotelKey mapping loaded for property — skipping", {
+          const parsedBusinessDate = parseHotelKeyBusinessDate(
+            hotelKeyS3.filename,
+          );
+          const businessDate = parsedBusinessDate ?? folderDate;
+          if (!parsedBusinessDate) {
+            logger.warn(
+              "Could not parse business date from HotelKey filename — falling back to folder date",
+              { propertyId, filename: hotelKeyS3.filename, folderDate },
+            );
+          }
+
+          const reportKey = `${propertyId}|${businessDate}`;
+
+          // Guard against the same property+date being added twice in one run
+          // (would double-count records in the consolidated report).
+          if (handledReportKeys.has(reportKey)) {
+            logger.debug(
+              "HotelKey report already handled in this run — skipping",
+              {
+                propertyId,
+                businessDate,
+                fileKey: hotelKeyS3.key,
+              },
+            );
+            continue;
+          }
+
+          // Duplicate detection
+          const duplicateCheck = await this.duplicateDetector.checkIfProcessed(
             propertyId,
-            folderDate,
-          });
-          continue;
-        }
+            businessDate,
+            correlationId,
+          );
 
-        let report;
-        try {
-          const rawText = this.extractRawText(hotelKeyFile.originalContent);
-          report = parseHotelKeyReport(rawText);
-        } catch (err) {
-          logger.error("Failed to parse HotelKey report", err as Error, {
-            fileKey: hotelKeyFile.fileKey,
-          });
-          continue;
-        }
+          if (duplicateCheck.isAlreadyProcessed) {
+            const senderEmail = await this.getSenderEmailFromMetadata(
+              hotelKeyFile.fileKey,
+              correlationId,
+            );
+            const isOverride =
+              overrideEmails.length > 0 &&
+              senderEmail !== null &&
+              overrideEmails.includes(senderEmail.toLowerCase());
 
-        const jeRecords = transformHotelKeyReportToJERecords(
-          report,
-          mapping,
-          correlationId,
-        );
-        const statJERecords = transformHotelKeyReportToStatJERecords(
-          report,
-          mapping,
-          correlationId,
-        );
+            if (!isOverride) {
+              skippedDuplicates.push({
+                propertyName: propertyId,
+                businessDate,
+                fileKey: hotelKeyFile.fileKey,
+                reason: "already_processed",
+              });
+              continue;
+            }
+          }
 
-        const allRecords = [
-          ...jeRecords.map((r) => ({ ...r, propertyId })),
-          ...statJERecords.map((r) => ({ ...r, propertyId })),
-        ];
+          const mapping = hotelKeyMappings.get(propertyId);
+          if (!mapping) {
+            logger.warn("No HotelKey mapping loaded for property — skipping", {
+              propertyId,
+              folderDate,
+            });
+            continue;
+          }
 
-        if (allRecords.length === 0) continue;
+          let report;
+          try {
+            const rawText = this.extractRawText(hotelKeyFile.originalContent);
+            report = parseHotelKeyReport(rawText);
+          } catch (err) {
+            logger.error("Failed to parse HotelKey report", err as Error, {
+              fileKey: hotelKeyFile.fileKey,
+            });
+            continue;
+          }
 
-        const propertyConfigService = getPropertyConfigService();
-        const propertyConfig =
-          propertyConfigService.getPropertyConfigOrDefault(propertyId);
+          const jeRecords = transformHotelKeyReportToJERecords(
+            report,
+            mapping,
+            correlationId,
+          );
+          const statJERecords = transformHotelKeyReportToStatJERecords(
+            report,
+            mapping,
+            correlationId,
+          );
 
-        if (!reportsByProperty[reportKey]) {
-          reportsByProperty[reportKey] = {
+          const allRecords = [
+            ...jeRecords.map((r) => ({ ...r, propertyId })),
+            ...statJERecords.map((r) => ({ ...r, propertyId })),
+          ];
+
+          if (allRecords.length === 0) continue;
+
+          const propertyConfigService = getPropertyConfigService();
+          const propertyConfig =
+            propertyConfigService.getPropertyConfigOrDefault(propertyId);
+
+          if (!reportsByProperty[reportKey]) {
+            reportsByProperty[reportKey] = {
+              propertyId,
+              propertyName: propertyConfig.propertyName,
+              reportDate: businessDate,
+              totalFiles: 0,
+              totalRecords: 0,
+              data: [],
+              summary: {
+                processingTime: 0,
+                errors: [],
+                successfulFiles: 0,
+                failedFiles: 0,
+              },
+            };
+          }
+
+          const reportEntry = reportsByProperty[reportKey];
+          reportEntry.totalFiles += 1;
+          reportEntry.totalRecords += allRecords.length;
+          reportEntry.data.push(...allRecords);
+          reportEntry.summary.successfulFiles += 1;
+          handledReportKeys.add(reportKey);
+
+          logger.info("HotelKey file processed", {
             propertyId,
-            propertyName: propertyConfig.propertyName,
-            reportDate: businessDate,
-            totalFiles: 0,
-            totalRecords: 0,
-            data: [],
-            summary: {
-              processingTime: 0,
-              errors: [],
-              successfulFiles: 0,
-              failedFiles: 0,
-            },
-          };
+            businessDate,
+            jeRecords: jeRecords.length,
+            statJERecords: statJERecords.length,
+          });
         }
-
-        const reportEntry = reportsByProperty[reportKey];
-        reportEntry.totalFiles += 1;
-        reportEntry.totalRecords += allRecords.length;
-        reportEntry.data.push(...allRecords);
-        reportEntry.summary.successfulFiles += 1;
-
-        logger.info("HotelKey file processed", {
-          propertyId,
-          businessDate,
-          jeRecords: jeRecords.length,
-          statJERecords: statJERecords.length,
-        });
       }
     }
   }
