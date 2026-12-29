@@ -158,42 +158,186 @@ describe("transformHotelKeyReportToJERecords", () => {
     expect(records).toHaveLength(0);
   });
 
-  it("emits one record per mapping row with no automatic combining", () => {
-    // VISA, MASTER, DISCOVER all target the same GL account in the real
-    // mapping, but with no Xref-Key-style grouping signal, each should
-    // still produce its own JE line (see module doc comment).
-    const report = buildReport({
-      chargeTypesByCode: new Map([
-        ["VISA", { "Net Today": 100 }],
-        ["MASTER", { "Net Today": 50 }],
-        ["DISCOVER", { "Net Today": 25 }],
-      ]),
-    });
-    const mapping = buildMapping([
-      buildEntry({ account: "VISA", multiplier: -1, glAcctCode: "10030-531" }),
+  describe("Visa/MC/Discover combining", () => {
+    const cardEntry = (
+      account: string,
+      glAcctCode = "10030-531",
+    ): HotelKeyMappingEntry =>
       buildEntry({
-        account: "MASTER",
-        multiplier: -1,
-        glAcctCode: "10030-531",
-      }),
-      buildEntry({
-        account: "DISCOVER",
-        multiplier: -1,
-        glAcctCode: "10030-531",
-      }),
-    ]);
+        account,
+        description: account,
+        multiplier: 1,
+        glAcctCode,
+        glAcctName: "Cash in Checking",
+      });
 
-    const records = transformHotelKeyReportToJERecords(
-      report,
-      mapping,
-      "corr-7",
-    );
-    expect(records).toHaveLength(3);
-    expect(records.map((r) => r.sourceCode).sort()).toEqual([
-      "DISCOVER",
-      "MASTER",
-      "VISA",
-    ]);
+    it("combines VISA, MASTER and DISCOVER into one Visa/MC/Discover row", () => {
+      const report = buildReport({
+        chargeTypesByCode: new Map([
+          ["VISA", { "Net Today": 100 }],
+          ["MASTER", { "Net Today": 50 }],
+          ["DISCOVER", { "Net Today": 25 }],
+        ]),
+      });
+      const mapping = buildMapping([
+        cardEntry("VISA"),
+        cardEntry("MASTER"),
+        cardEntry("DISCOVER"),
+      ]);
+
+      const records = transformHotelKeyReportToJERecords(
+        report,
+        mapping,
+        "corr-7",
+      );
+
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        sourceDescription: "Visa/MC/Discover",
+        paymentMethod: "Visa/MC/Discover",
+        targetCode: "10030-531",
+        mappedAmount: 175,
+      });
+    });
+
+    it("still combines when Discover is zero (Visa + MasterCard only)", () => {
+      const report = buildReport({
+        chargeTypesByCode: new Map([
+          ["VISA", { "Net Today": 4978.58 }],
+          ["MASTER", { "Net Today": 3115.44 }],
+          ["DISCOVER", { "Net Today": 0 }],
+        ]),
+      });
+      const mapping = buildMapping([
+        cardEntry("VISA"),
+        cardEntry("MASTER"),
+        cardEntry("DISCOVER"),
+      ]);
+
+      const records = transformHotelKeyReportToJERecords(
+        report,
+        mapping,
+        "corr-8",
+      );
+
+      expect(records).toHaveLength(1);
+      expect(records[0].sourceDescription).toBe("Visa/MC/Discover");
+      expect(records[0].mappedAmount).toBeCloseTo(8094.02, 2);
+    });
+
+    it("never combines AMEX and keeps it as its own row", () => {
+      const report = buildReport({
+        chargeTypesByCode: new Map([
+          ["VISA", { "Net Today": 100 }],
+          ["MASTER", { "Net Today": 50 }],
+          ["AMEX", { "Net Today": 30 }],
+        ]),
+      });
+      const mapping = buildMapping([
+        cardEntry("VISA"),
+        cardEntry("MASTER"),
+        cardEntry("AMEX"),
+      ]);
+
+      const records = transformHotelKeyReportToJERecords(
+        report,
+        mapping,
+        "corr-9",
+      );
+
+      expect(records).toHaveLength(2);
+      const combined = records.find(
+        (r) => r.sourceDescription === "Visa/MC/Discover",
+      );
+      const amex = records.find((r) => r.sourceCode === "AMEX");
+      expect(combined?.mappedAmount).toBe(150);
+      expect(amex?.mappedAmount).toBe(30);
+    });
+
+    it("keeps separate rows when the cards map to different GL accounts", () => {
+      const report = buildReport({
+        chargeTypesByCode: new Map([
+          ["VISA", { "Net Today": 100 }],
+          ["MASTER", { "Net Today": 50 }],
+        ]),
+      });
+      const mapping = buildMapping([
+        cardEntry("VISA", "10030-531"),
+        cardEntry("MASTER", "10031-532"),
+      ]);
+
+      const records = transformHotelKeyReportToJERecords(
+        report,
+        mapping,
+        "corr-10",
+      );
+
+      expect(records.map((r) => r.sourceCode).sort()).toEqual([
+        "MASTER",
+        "VISA",
+      ]);
+      expect(records.some((r) => r.paymentMethod)).toBe(false);
+    });
+
+    it("does not 'combine' a single card row", () => {
+      const report = buildReport({
+        chargeTypesByCode: new Map([["VISA", { "Net Today": 100 }]]),
+      });
+      const mapping = buildMapping([cardEntry("VISA")]);
+
+      const records = transformHotelKeyReportToJERecords(
+        report,
+        mapping,
+        "corr-11",
+      );
+
+      expect(records).toHaveLength(1);
+      expect(records[0].sourceCode).toBe("VISA");
+      expect(records[0].paymentMethod).toBeUndefined();
+    });
+
+    it("emits nothing when the combined amount nets to zero", () => {
+      const report = buildReport({
+        chargeTypesByCode: new Map([
+          ["VISA", { "Net Today": 0 }],
+          ["MASTER", { "Net Today": 0 }],
+        ]),
+      });
+      const mapping = buildMapping([cardEntry("VISA"), cardEntry("MASTER")]);
+
+      expect(
+        transformHotelKeyReportToJERecords(report, mapping, "corr-12"),
+      ).toHaveLength(0);
+    });
+
+    it("keeps the combined row at the position of the first card row", () => {
+      const report = buildReport({
+        chargeTypesByCode: new Map([
+          ["1000", { "Net Today": 500 }],
+          ["VISA", { "Net Today": 100 }],
+          ["MASTER", { "Net Today": 50 }],
+          ["AMEX", { "Net Today": 30 }],
+        ]),
+      });
+      const mapping = buildMapping([
+        buildEntry({ account: "1000" }),
+        cardEntry("VISA"),
+        cardEntry("MASTER"),
+        cardEntry("AMEX"),
+      ]);
+
+      const records = transformHotelKeyReportToJERecords(
+        report,
+        mapping,
+        "corr-13",
+      );
+
+      expect(records.map((r) => r.sourceDescription)).toEqual([
+        "ACCOMMODATION",
+        "Visa/MC/Discover",
+        "AMEX",
+      ]);
+    });
   });
 });
 

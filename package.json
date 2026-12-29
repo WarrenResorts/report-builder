@@ -50,7 +50,7 @@
     "@types/pdf-parse": "^1.1.5",
     "adm-zip": "^0.6.1",
     "exceljs": "^4.4.0",
-    "mailparser": "^3.9.28",
+    "mailparser": "^3.15.17",
     "pdf-parse": "^1.1.1"
   },
   "devDependencies": {
