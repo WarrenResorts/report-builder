@@ -35,6 +35,19 @@ const CHOICE_SENTINEL = "__choice__";
 const CHOICE_ZIP_CODE_PATTERN = /All_Night_Audit_Reports_([A-Z]{2}\d{3})_/i;
 
 /**
+ * Pattern to extract the hotel code from a HotelKey attachment filename.
+ * HotelKey names its nightly files `{Mon} {D}, {YYYY}-{CODE}-{Hotel Name}-{type}`.
+ * Example (as attached to the email):
+ * "Dec 24, 2026-HSAOR-Holiday Inn Express and Suites Ashland-final-audit.csv"
+ * → "HSAOR". The separators are matched loosely (space, comma, or underscore)
+ * so the sanitized form stored in S3 ("Dec_24_2026-HSAOR-…") matches too.
+ * Matches both the `final-audit` CSV and the `hotel-statistics` PDF so the two
+ * files from one email always route to the same property.
+ */
+const HOTELKEY_FILENAME_CODE_PATTERN =
+  /^[A-Za-z]{3,9}[\s_]+\d{1,2}[,\s_]+\d{4}-([A-Za-z0-9]+)-.+-(?:final-audit|hotel-statistics)\b.*\.(?:csv|pdf)$/i;
+
+/**
  * EmailProcessor handles incoming emails from Amazon SES, extracts attachments,
  * and stores them in S3 with proper organization by property and date.
  *
@@ -487,8 +500,14 @@ export class EmailProcessor {
       parsedEmail.from?.value?.[0]?.address ||
       parsedEmail.from?.text ||
       "unknown-sender";
-    const propertyId = await this.getPropertyIdFromSender(
+    const senderPropertyId = await this.getPropertyIdFromSender(
       senderEmail,
+      correlationId,
+    );
+    const propertyId = await this.resolvePropertyIdForHotelKeyOverride(
+      attachment.filename,
+      senderEmail,
+      senderPropertyId,
       correlationId,
     );
 
@@ -603,6 +622,82 @@ export class EmailProcessor {
         },
       );
       return "unknown-property";
+    }
+  }
+
+  /**
+   * Routes a HotelKey attachment from an override sender to its property.
+   *
+   * Override senders (the `email/override-sender` list) are trusted staff who
+   * forward or re-send hotel reports from their own mailboxes, so their address
+   * is not in the sender→property mapping. HotelKey files carry the hotel code
+   * in their filename (e.g. "HSAOR"), so for an override sender we look up
+   * `hotelkey:{code}` in the same SSM mapping (mirrors `choice:{code}`).
+   *
+   * Returns `senderPropertyId` unchanged when the sender is not an override
+   * sender, the filename is not a HotelKey file, or the code isn't mapped.
+   *
+   * @param filename - Original attachment filename
+   * @param senderEmail - Sender email address
+   * @param senderPropertyId - Property resolved from the sender mapping
+   * @param correlationId - Correlation ID for tracking
+   * @returns Property slug to store the attachment under
+   *
+   * @private
+   */
+  private async resolvePropertyIdForHotelKeyOverride(
+    filename: string | undefined,
+    senderEmail: string,
+    senderPropertyId: string,
+    correlationId: string,
+  ): Promise<string> {
+    const codeMatch = filename?.match(HOTELKEY_FILENAME_CODE_PATTERN);
+    if (!codeMatch) return senderPropertyId;
+
+    const logger = createCorrelatedLogger(correlationId, {
+      senderEmail,
+      filename,
+      operation: "resolve_property_id_hotelkey_override",
+    });
+
+    try {
+      const overrideEmails = await retryParameterStoreOperation(
+        () => this.parameterStore.getOverrideEmails(),
+        correlationId,
+        "get_override_emails_for_hotelkey",
+      );
+      if (!overrideEmails.includes(senderEmail.toLowerCase())) {
+        return senderPropertyId;
+      }
+
+      const lookupKey = `hotelkey:${codeMatch[1].toLowerCase()}`;
+      const resolvedSlug = await this.getPropertyIdFromSender(
+        lookupKey,
+        correlationId,
+      );
+
+      if (resolvedSlug === "unknown-property") {
+        logger.warn(
+          "Override sender sent a HotelKey file but its hotel code is not mapped",
+          { lookupKey, fallbackPropertyId: senderPropertyId },
+        );
+        return senderPropertyId;
+      }
+
+      logger.info(
+        "Override sender sending HotelKey file — using filename routing",
+        { lookupKey, propertyId: resolvedSlug },
+      );
+      return resolvedSlug;
+    } catch (error) {
+      logger.warn(
+        "Could not check override senders for HotelKey file — using sender mapping",
+        {
+          error: (error as Error).message,
+          fallbackPropertyId: senderPropertyId,
+        },
+      );
+      return senderPropertyId;
     }
   }
 
