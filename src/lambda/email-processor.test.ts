@@ -1203,6 +1203,208 @@ describe("EmailProcessor", () => {
       expect(result.processedAttachments[0]).toContain("unknown-property");
     });
   });
+
+  describe("HotelKey override-sender routing", () => {
+    // Real attachment names exactly as HotelKey sends them (spaces + comma).
+    const HOTELKEY_CSV =
+      "Dec 24, 2026-HSAOR-Holiday Inn Express and Suites Ashland-final-audit.csv";
+    const HOTELKEY_PDF =
+      "Dec 24, 2026-HSAOR-Holiday Inn Express and Suites Ashland-hotel-statistics.pdf";
+    const CLOVER = "holiday-inn-express-clover-lane";
+
+    const buildSesEvent = (messageId: string): SESEvent => ({
+      Records: [
+        {
+          eventSource: "aws:ses",
+          eventVersion: "1.0",
+          ses: {
+            mail: {
+              messageId,
+              timestamp: "2026-12-24T12:00:00.000Z",
+              source: "sender@example.com",
+              destination: ["inbound@aws.example.com"],
+            } as SESMail,
+            receipt: {
+              recipients: ["inbound@aws.example.com"],
+              timestamp: "2026-12-24T12:00:00.000Z",
+              processingTimeMillis: 100,
+              ...defaultReceiptVerdicts,
+              action: {
+                type: "S3",
+                bucketName: "test-bucket",
+                objectKey: `raw-emails/${messageId}`,
+              },
+            },
+          },
+        },
+      ],
+    });
+
+    const mockEmail = (sender: string, filenames: string[]) => {
+      mockS3Client.send.mockResolvedValueOnce({
+        Body: {
+          transformToByteArray: () => Promise.resolve(Buffer.from("raw email")),
+        },
+      });
+      (simpleParser as Mock).mockResolvedValue({
+        from: { value: [{ address: sender }], text: sender },
+        to: { text: "inbound@aws.example.com" },
+        subject: "HSAOR Daily Reports",
+        date: new Date("2026-12-24T12:00:00.000Z"),
+        attachments: filenames.map((filename) => ({
+          filename,
+          contentType: filename.endsWith(".pdf")
+            ? "application/pdf"
+            : "text/csv",
+          content: Buffer.from("data"),
+          size: 100,
+        })),
+      });
+      mockS3Client.send.mockResolvedValue({});
+    };
+
+    it("routes HotelKey CSV and PDF from an override sender to the property", async () => {
+      mockEmail("johnhayesnielsen@gmail.com", [HOTELKEY_CSV, HOTELKEY_PDF]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({
+        "hotelkey:hsaor": CLOVER,
+      });
+      mockParameterStore.getOverrideEmails.mockResolvedValue([
+        "johnhayesnielsen@gmail.com",
+      ]);
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-override-test"),
+      );
+
+      expect(result.statusCode).toBe(200);
+      expect(result.processedAttachments).toHaveLength(2);
+      for (const key of result.processedAttachments) {
+        expect(key).toContain(`daily-files/${CLOVER}/`);
+      }
+    });
+
+    it("also matches the sanitized, underscore form of the filename", async () => {
+      mockEmail("johnhayesnielsen@gmail.com", [
+        "Dec_24_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit.csv",
+        "Dec_24_2026-HSAOR-Holiday_Inn_Express_and_Suites_Ashland-final-audit (1).csv",
+      ]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({
+        "hotelkey:hsaor": CLOVER,
+      });
+      mockParameterStore.getOverrideEmails.mockResolvedValue([
+        "johnhayesnielsen@gmail.com",
+      ]);
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-override-underscore-test"),
+      );
+
+      expect(result.processedAttachments).toHaveLength(2);
+      for (const key of result.processedAttachments) {
+        expect(key).toContain(`daily-files/${CLOVER}/`);
+      }
+    });
+
+    it("matches the override sender case-insensitively", async () => {
+      mockEmail("JohnHayesNielsen@Gmail.com", [HOTELKEY_CSV]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({
+        "hotelkey:hsaor": CLOVER,
+      });
+      mockParameterStore.getOverrideEmails.mockResolvedValue([
+        "johnhayesnielsen@gmail.com",
+      ]);
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-override-case-test"),
+      );
+
+      expect(result.processedAttachments[0]).toContain(CLOVER);
+    });
+
+    it("does not route HotelKey files from a sender that is not on the override list", async () => {
+      mockEmail("random@example.com", [HOTELKEY_CSV]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({
+        "hotelkey:hsaor": CLOVER,
+      });
+      mockParameterStore.getOverrideEmails.mockResolvedValue([
+        "johnhayesnielsen@gmail.com",
+      ]);
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-nonoverride-test"),
+      );
+
+      expect(result.processedAttachments[0]).toContain("unknown-property");
+    });
+
+    it("keeps the sender mapping for the real HotelKey sender", async () => {
+      mockEmail("no-reply@hotelkeyapp.com", [HOTELKEY_CSV, HOTELKEY_PDF]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({
+        "no-reply@hotelkeyapp.com": CLOVER,
+      });
+      mockParameterStore.getOverrideEmails.mockResolvedValue([
+        "johnhayesnielsen@gmail.com",
+      ]);
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-realsender-test"),
+      );
+
+      expect(result.processedAttachments).toHaveLength(2);
+      for (const key of result.processedAttachments) {
+        expect(key).toContain(`daily-files/${CLOVER}/`);
+      }
+    });
+
+    it("falls back to the sender mapping when the hotel code is not mapped", async () => {
+      mockEmail("johnhayesnielsen@gmail.com", [HOTELKEY_CSV]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({});
+      mockParameterStore.getOverrideEmails.mockResolvedValue([
+        "johnhayesnielsen@gmail.com",
+      ]);
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-unmapped-code-test"),
+      );
+
+      expect(result.statusCode).toBe(200);
+      expect(result.processedAttachments[0]).toContain("unknown-property");
+    });
+
+    it("does not check override senders for non-HotelKey filenames", async () => {
+      mockEmail("johnhayesnielsen@gmail.com", ["report.pdf"]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({
+        "hotelkey:hsaor": CLOVER,
+      });
+      mockParameterStore.getOverrideEmails.mockResolvedValue([
+        "johnhayesnielsen@gmail.com",
+      ]);
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-nonmatching-name-test"),
+      );
+
+      expect(mockParameterStore.getOverrideEmails).not.toHaveBeenCalled();
+      expect(result.processedAttachments[0]).toContain("unknown-property");
+    });
+
+    it("still stores the file under the sender mapping when the override lookup fails", async () => {
+      mockEmail("johnhayesnielsen@gmail.com", [HOTELKEY_CSV]);
+      mockParameterStore.getPropertyMapping.mockResolvedValue({
+        "johnhayesnielsen@gmail.com": "some-property",
+      });
+      mockParameterStore.getOverrideEmails.mockRejectedValue(
+        new Error("Parameter store error"),
+      );
+
+      const result = await emailProcessor.processEmail(
+        buildSesEvent("hotelkey-override-error-test"),
+      );
+
+      expect(result.statusCode).toBe(200);
+      expect(result.processedAttachments[0]).toContain("some-property");
+    });
+  });
 });
 
 /**
